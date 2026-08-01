@@ -1,0 +1,2 @@
+# One host per line. Formats: host | user@host | host:port | user@host:port
+web01.zav-mb.loc

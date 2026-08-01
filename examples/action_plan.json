@@ -1,0 +1,37 @@
+{
+  "schema": "linux-apply.action-plan",
+  "schema_version": "1.0",
+  "generated": "2026-08-01T07:26:21+00:00",
+  "generator": {
+    "tool": "linux-apply",
+    "version": "1.1.0",
+    "build": "2026-07-31.users-firewall"
+  },
+  "source": {
+    "origin_schema": "linux-patch.update-plan",
+    "origin_generator": {
+      "tool": "linux-patch",
+      "version": "1.0.0",
+      "build": "2026-07-31.initial"
+    },
+    "security_only": false
+  },
+  "summary": {
+    "hosts": 1,
+    "actions": 1
+  },
+  "hosts": [
+    {
+      "host": "web01.zav-mb.loc",
+      "actions": [
+        {
+          "id": "web01.zav-mb.loc:dnf-update",
+          "description": "update 5 package(s) (4 security)",
+          "validate": "dnf -q check-update kernel openssl openssl-libs sudo vim-minimal >/dev/null 2>&1; [ $? -eq 100 ]",
+          "run": "dnf -y update kernel openssl openssl-libs sudo vim-minimal",
+          "kind": "patch.update"
+        }
+      ]
+    }
+  ]
+}
