@@ -20,8 +20,8 @@ snippet:
 {
   "schema": "linux-apply.action-plan",
   "hosts": [
-    {"host": "web01.zav-mb.loc", "actions": [
-      {"id": "web01.zav-mb.loc:dnf-update",
+    {"host": "web01.hostname.loc", "actions": [
+      {"id": "web01.hostname.loc:dnf-update",
        "description": "update 5 package(s) (4 security)",
        "validate": "dnf -q check-update kernel openssl ...; [ $? -eq 100 ]",
        "run": "dnf -y update kernel openssl ...",
@@ -69,7 +69,7 @@ linux-apply adapt --from patch --plan patch_plan.json -o action_plan.json
 Run an action plan, confirming per host:
 
 ```
-linux-apply run --plan action_plan.json -H hosts.txt -u sa.vko \
+linux-apply run --plan action_plan.json -H hosts.txt -u local.user \
     --ask-ssh-pass --sudo-pass-same-as-ssh
 ```
 
@@ -77,21 +77,21 @@ Or adapt and run a tool plan in one step:
 
 ```
 linux-apply run --from patch --tool-plan patch_plan.json --security \
-    -H hosts.txt -u sa.vko --ask-ssh-pass --sudo-pass-same-as-ssh
+    -H hosts.txt -u local.user --ask-ssh-pass --sudo-pass-same-as-ssh
 ```
 
 Lock stale accounts from a linux-users plan, and expire them too:
 
 ```
 linux-apply run --from users --tool-plan users_plan.json --expire \
-    -H hosts.txt -u sa.vko --ask-ssh-pass --sudo-pass-same-as-ssh
+    -H hosts.txt -u local.user --ask-ssh-pass --sudo-pass-same-as-ssh
 ```
 
 Reconcile firewalld from a linux-firewall plan:
 
 ```
 linux-apply run --from firewall --tool-plan firewall_plan.json \
-    -H hosts.txt -u sa.vko --ask-ssh-pass --sudo-pass-same-as-ssh
+    -H hosts.txt -u local.user --ask-ssh-pass --sudo-pass-same-as-ssh
 ```
 
 `run` writes `apply_results.json` recording each action's outcome: applied,

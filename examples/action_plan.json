@@ -22,10 +22,10 @@
   },
   "hosts": [
     {
-      "host": "web01.zav-mb.loc",
+      "host": "web01.hostname.loc",
       "actions": [
         {
-          "id": "web01.zav-mb.loc:dnf-update",
+          "id": "web01.hostname.loc:dnf-update",
           "description": "update 5 package(s) (4 security)",
           "validate": "dnf -q check-update kernel openssl openssl-libs sudo vim-minimal >/dev/null 2>&1; [ $? -eq 100 ]",
           "run": "dnf -y update kernel openssl openssl-libs sudo vim-minimal",

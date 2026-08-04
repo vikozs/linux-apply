@@ -22,10 +22,10 @@ def test_adapt_patch_plan_builds_actions():
     assert ap["schema"] == la.ACTION_PLAN_SCHEMA
     # sample plan: web01 has 5 updates, db01 clean, app02 down
     hosts = {h["host"] for h in ap["hosts"]}
-    assert "web01.zav-mb.loc" in hosts
-    assert "db01.zav-mb.loc" not in hosts      # no updates -> no action
-    assert "app02.zav-mb.loc" not in hosts     # unreachable -> skipped
-    web = next(h for h in ap["hosts"] if h["host"] == "web01.zav-mb.loc")
+    assert "web01.hostname.loc" in hosts
+    assert "db01.hostname.loc" not in hosts      # no updates -> no action
+    assert "app02.hostname.loc" not in hosts     # unreachable -> skipped
+    web = next(h for h in ap["hosts"] if h["host"] == "web01.hostname.loc")
     act = web["actions"][0]
     assert act["kind"] == "patch.update"
     assert "dnf -y update" in act["run"]
@@ -34,7 +34,7 @@ def test_adapt_patch_plan_builds_actions():
 
 def test_adapt_patch_security_only():
     ap = la.adapt_patch_plan(patch_plan(), security_only=True)
-    web = next(h for h in ap["hosts"] if h["host"] == "web01.zav-mb.loc")
+    web = next(h for h in ap["hosts"] if h["host"] == "web01.hostname.loc")
     run = web["actions"][0]["run"]
     assert "--security update" in run
     # vim-minimal is the only non-security update in the sample; must be gone
@@ -154,7 +154,7 @@ def users_plan():
 
 def test_adapt_users_builds_lock_actions():
     ap = la.adapt_users_plan(users_plan())
-    web = next(h for h in ap["hosts"] if h["host"] == "web01.zav-mb.loc")
+    web = next(h for h in ap["hosts"] if h["host"] == "web01.hostname.loc")
     users = sorted(a["id"].split(":lock:")[1] for a in web["actions"])
     assert users == ["bob", "eve", "olduser"]
     act = web["actions"][0]
@@ -167,7 +167,7 @@ def test_adapt_users_builds_lock_actions():
 
 def test_adapt_users_expire():
     ap = la.adapt_users_plan(users_plan(), expire=True)
-    web = next(h for h in ap["hosts"] if h["host"] == "web01.zav-mb.loc")
+    web = next(h for h in ap["hosts"] if h["host"] == "web01.hostname.loc")
     act = web["actions"][0]
     assert "chage -E 1" in act["run"] and act["kind"] == "account.lock_expire"
 
@@ -207,7 +207,7 @@ def firewall_plan():
 
 def test_adapt_firewall_builds_rule_actions_and_reload():
     ap = la.adapt_firewall_plan(firewall_plan())
-    web = next(h for h in ap["hosts"] if h["host"] == "web01.zav-mb.loc")
+    web = next(h for h in ap["hosts"] if h["host"] == "web01.hostname.loc")
     kinds = [a["kind"] for a in web["actions"]]
     assert "firewall.add-service" in kinds
     assert "firewall.remove-service" in kinds
@@ -223,9 +223,9 @@ def test_adapt_firewall_builds_rule_actions_and_reload():
 def test_adapt_firewall_skips_unmanaged_and_nftables():
     ap = la.adapt_firewall_plan(firewall_plan())
     hosts = {h["host"] for h in ap["hosts"]}
-    assert "nftbox.zav-mb.loc" not in hosts       # nftables backend
+    assert "nftbox.hostname.loc" not in hosts       # nftables backend
     # guard host has zero changes -> no actions
-    assert "guard.zav-mb.loc" not in hosts
+    assert "guard.hostname.loc" not in hosts
 
 
 def test_adapt_firewall_defensive_ssh_guard():
