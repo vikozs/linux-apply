@@ -1,5 +1,6 @@
 import json
 import os
+import stat
 import subprocess
 
 import pytest
@@ -46,13 +47,13 @@ def test_adapt_rejects_wrong_schema():
         la.adapt_patch_plan({"schema": "something-else"})
 
 
-def test_adapt_quotes_hostile_package_name():
+@pytest.mark.parametrize("name", ["a; rm -rf /", "--nogpgcheck", ""])
+def test_adapt_refuses_what_is_not_a_package_name(name):
     plan = {"schema": "linux-patch.update-plan",
             "hosts": [{"host": "h", "reachable": True,
-                       "updates": [{"name": "a; rm -rf /", "security": False}]}]}
-    ap = la.adapt_patch_plan(plan)
-    run = ap["hosts"][0]["actions"][0]["run"]
-    assert "'a; rm -rf /'" in run
+                       "updates": [{"name": name, "security": False}]}]}
+    with pytest.raises(ValueError):
+        la.adapt_patch_plan(plan)
 
 
 # --- script builder ---------------------------------------------------------
@@ -84,9 +85,7 @@ def test_generated_script_executes_locally():
         la.make_action("a:skip", "skip when validate fails", run="echo ran-b",
                        validate="false"),
     ]
-    s = la.build_host_script(actions)
-    out = subprocess.run(["bash"], input=s, text=True, capture_output=True)
-    res = la.parse_host_result(Result("local", ok=True, stdout=out.stdout))
+    res = _run_locally(actions)
     by = {a["id"]: a for a in res["actions"]}
     assert by["a:needed"]["outcome"] == "applied"
     assert by["a:skip"]["outcome"] == "skipped_not_needed"
@@ -94,11 +93,15 @@ def test_generated_script_executes_locally():
 
 # --- result parsing ---------------------------------------------------------
 
+def planned(*ids):
+    return [la.make_action(i, i, "true") for i in ids]
+
+
 def test_parse_host_result_outcomes():
     body = ("===ACTION===\nid|h:1\nvalidate|needed\nrun|ok\n"
             "===ACTION===\nid|h:2\nvalidate|skip\n"
             "===ACTION===\nid|h:3\nvalidate|needed\nrun|fail\n===END===\n")
-    res = la.parse_host_result(Result("h", ok=True, stdout=body))
+    res = la.parse_host_result(Result("h", ok=True, stdout=body), planned("h:1", "h:2", "h:3"))
     by = {a["id"]: a["outcome"] for a in res["actions"]}
     assert by["h:1"] == "applied"
     assert by["h:2"] == "skipped_not_needed"
@@ -106,7 +109,7 @@ def test_parse_host_result_outcomes():
 
 
 def test_parse_host_result_unreachable():
-    res = la.parse_host_result(Result("dead", ok=False, error="timeout"))
+    res = la.parse_host_result(Result("dead", ok=False, error="timeout"), planned("a"))
     assert res["reachable"] is False and res["actions"] == []
 
 
@@ -173,7 +176,7 @@ def test_adapt_users_expire():
 
 
 def test_adapt_users_never_locks_root():
-    plan = {"schema": "linux-users.account-plan",
+    plan = {"schema": "linux-users.account-plan", "generated": "2026-07-31T17:51:05Z",
             "hosts": [{"host": "h", "reachable": True,
                        "candidates": [{"user": "root", "uid": 0,
                                        "action": "lock_account"},
@@ -264,26 +267,27 @@ def test_all_adapters_registered():
 
 # --- apply safety -----------------------------------------------------------
 
-def _run_locally(script, tmp_path=None):
-    env = dict(os.environ)
+def _run_locally(actions, tmp_path=None, **env):
+    script = la.build_host_script(actions)
+    env = dict(os.environ, **env)
     if tmp_path:
         env["PATH"] = "%s:%s" % (tmp_path, env["PATH"])
     out = subprocess.run(["bash"], input=script, text=True, capture_output=True,
                          env=env, cwd=str(tmp_path) if tmp_path else None)
-    return la.parse_host_result(Result("h", ok=True, stdout=out.stdout))
+    return la.parse_host_result(Result("h", ok=True, stdout=out.stdout), actions)
 
 
 @pytest.mark.parametrize("name", ["$(touch pwned)", "`touch pwned`", 'a";touch pwned;"'])
 def test_action_id_is_never_executed(tmp_path, name):
-    res = _run_locally(la.build_host_script(
-        [la.make_action("h:lock:" + name, "x", run="true", validate="false")]), tmp_path)
+    res = _run_locally(
+        [la.make_action("h:lock:" + name, "x", run="true", validate="false")], tmp_path)
     assert not (tmp_path / "pwned").exists()
     assert res["actions"][0]["id"] == "h:lock:" + name
 
 
 def test_action_id_cannot_inject_lines():
-    res = _run_locally(la.build_host_script(
-        [la.make_action("a\nrun|ok", "x", run="false")]))
+    res = _run_locally(
+        [la.make_action("a\nrun|ok", "x", run="false")])
     assert [a["outcome"] for a in res["actions"]] == ["failed"]
 
 
@@ -296,7 +300,7 @@ def test_dnf_check_failure_is_not_reported_as_current(tmp_path, rc, outcome):
     plan = {"schema": "linux-patch.update-plan",
             "hosts": [{"host": "h", "reachable": True, "updates": [{"name": "bash"}]}]}
     acts = la.adapt_patch_plan(plan)["hosts"][0]["actions"]
-    res = _run_locally(la.build_host_script(acts), tmp_path)
+    res = _run_locally(acts, tmp_path)
     assert res["actions"][0]["outcome"] == outcome
     assert la._counts(res["actions"])["failed"] == (outcome == "check_failed")
 
@@ -315,7 +319,7 @@ esac; done
 """
 
 
-def _firewall(tmp_path, runtime, permanent, ssh_port="22/tcp", **changes):
+def _firewall(tmp_path, runtime, permanent, ssh_port="22/tcp", env={}, **changes):
     for mode, names in (("runtime", runtime), ("permanent", permanent)):
         (tmp_path / mode).mkdir()
         for n in names:
@@ -327,7 +331,7 @@ def _firewall(tmp_path, runtime, permanent, ssh_port="22/tcp", **changes):
             "hosts": [{"host": "h", "reachable": True, "backend": "firewalld",
                        "managed": True, "default_zone": "public", "changes": changes}]}
     acts = la.adapt_firewall_plan(plan)["hosts"][0]["actions"]
-    res = _run_locally(la.build_host_script(acts), tmp_path)
+    res = _run_locally(acts, tmp_path, **env)
     after = {p.name.replace("_", "/") for p in (tmp_path / "runtime").iterdir()}
     return [a["outcome"] for a in res["actions"]], after
 
@@ -368,16 +372,119 @@ def test_firewall_range_covering_ssh_is_never_removed(tmp_path):
     assert "port=20-30/tcp" in after
 
 
-def _run(monkeypatch, tmp_path, label, hosts):
+def test_firewall_keeps_the_port_the_session_uses(tmp_path):
+    both = ["port=2222/tcp", "port=99/tcp"]
+    out, after = _firewall(tmp_path, both, both, remove_ports=["2200-2222/tcp", "2222/tcp",
+                                                               "99/tcp"],
+                           env={"SSH_CONNECTION": "10.0.0.1 5000 10.0.0.2 2222"})
+    assert out == ["check_failed", "check_failed", "applied", "applied"]
+    assert after == {"port=2222/tcp"}
+
+
+def test_actions_cannot_read_the_script_or_forge_its_output():
+    acts = planned("a", "b", "c")
+    acts[0]["run"] = "cat; printf 'run|fail\\n===ACTION===\\nid|b'"
+    acts[1]["run"] = "exit 0  # a comment"
+    acts[2]["validate"] = "echo '===END==='; false"
+    res = _run_locally(acts)
+    assert [a["outcome"] for a in res["actions"]] == ["applied", "applied",
+                                                      "skipped_not_needed"]
+    assert res["status"] == "done"
+
+
+def test_a_broken_off_run_keeps_what_was_done():
+    body = "===ACTION===\nid|a\nvalidate|needed\nrun|ok\n===ACTION===\nid|b\nvalidate|needed\n"
+    for r in (Result("h", ok=False, error="timeout", stdout=body),
+              Result("h", ok=True, stdout=body)):
+        res = la.parse_host_result(r, planned("a", "b", "c"))
+        assert res["reachable"] and res["status"] == "incomplete" and res["error"]
+        assert [a["outcome"] for a in res["actions"]] == ["applied", "unknown", "unknown"]
+
+
+def test_an_answer_for_another_action_is_not_trusted():
+    body = "===ACTION===\nid|other\nvalidate|needed\nrun|ok\n===END===\n"
+    res = la.parse_host_result(Result("h", ok=True, stdout=body), planned("a"))
+    assert res["actions"][0]["outcome"] == "unknown"
+
+
+NOW = 1785500000          # the day the plan was made
+
+
+def _lock(tmp_path, expire=False, last="Mon Jan  5 10:00:00 +0000 2026", who="",
+          shadow="bob:$6$x:1:0:9:7:::", uid="1002", **env):
+    stubs = {"who": "echo '%s'" % who if who is not None else "exit 1",
+             "lastlog": "echo header; [ -z '%s' ] || echo 'bob pts/0 10.0.0.1 %s'" % (last, last),
+             "getent": "echo '%s'" % shadow,
+             "id": '[ "$1" = -un ] && echo root || echo %s' % uid if uid else "exit 1",
+             "usermod": 'echo "$*" >> "%s/log"' % tmp_path,
+             "chage": 'echo "$*" >> "%s/log"' % tmp_path}
+    for tool, body in stubs.items():
+        (tmp_path / tool).write_text("#!/bin/bash\n%s\n" % body)
+        (tmp_path / tool).chmod(0o755)
+    plan = {"schema": "linux-users.account-plan",
+            "hosts": [{"host": "h", "reachable": True, "facts": {"now_epoch": str(NOW)},
+                       "keys": [{"user": "bob"}],
+                       "candidates": [{"user": "bob", "uid": 1002}]}]}
+    acts = la.adapt_users_plan(plan, expire=expire)["hosts"][0]["actions"]
+    return _run_locally(acts, tmp_path, **env)["actions"][0]["outcome"]
+
+
+def test_lock_guard(tmp_path):
+    env = {"SUDO_USER": ""}
+    assert _lock(tmp_path, **env) == "applied"
+    assert (tmp_path / "log").read_text() == "-L bob\n"
+    # used since the plan was made, on now, gone
+    assert _lock(tmp_path, last="Mon Dec  7 10:00:00 +0000 2026") == "skipped_not_needed"
+    assert _lock(tmp_path, who="bob pts/0") == "skipped_not_needed"
+    assert _lock(tmp_path, uid=None) == "skipped_not_needed"
+    # cannot tell, or not the account the plan means
+    assert _lock(tmp_path, who=None) == "check_failed"
+    assert _lock(tmp_path, last="") == "check_failed"
+    assert _lock(tmp_path, last="gestern") == "check_failed"
+    assert _lock(tmp_path, uid="0") == "check_failed"
+    assert _lock(tmp_path, SUDO_USER="bob") == "check_failed"
+
+
+def test_lock_guard_skips_what_is_already_locked(tmp_path):
+    locked, expired = "bob:!$6$x:1:0:9:7:::", "bob:!$6$x:1:0:9:7::1:"
+    assert _lock(tmp_path, shadow=locked) == "skipped_not_needed"
+    assert _lock(tmp_path, shadow=locked, expire=True) == "applied"
+    assert _lock(tmp_path, shadow=expired, expire=True) == "skipped_not_needed"
+
+
+def test_lock_without_expire_says_that_keys_stay_valid():
+    acts = la.adapt_users_plan(users_plan())["hosts"][0]["actions"]
+    bob = next(a for a in acts if a["id"].endswith(":bob"))
+    assert "SSH keys stay valid" in bob["description"]
+    acts = la.adapt_users_plan(users_plan(), expire=True)["hosts"][0]["actions"]
+    assert not any("SSH keys" in a["description"] for a in acts)
+
+
+@pytest.mark.parametrize("change", [{"uid": "0"}, {"uid": None}])
+def test_adapt_users_needs_a_uid(change):
+    plan = users_plan()
+    plan["hosts"][0]["candidates"][0].update(change)
+    with pytest.raises(ValueError):
+        la.adapt_users_plan(plan)
+
+
+def test_security_only_is_checked_as_such():
+    ap = la.adapt_patch_plan(patch_plan(), security_only=True)
+    assert "--security check-update" in ap["hosts"][0]["actions"][0]["validate"]
+
+
+def _run(monkeypatch, tmp_path, label, hosts, force=True):
     import argparse
     seen = []
 
     def fake(host, script, cfg):
         seen.append(host)
-        return Result(label, ok=True, stdout="===ACTION===\nid|x\nvalidate|needed\nrun|ok\n")
+        return Result(label, ok=True,
+                      stdout="===ACTION===\nid|x\nvalidate|needed\nrun|ok\n===END===\n")
     monkeypatch.setattr(la, "run_one", fake)
-    plan = la.action_plan({}, [{"host": label, "actions": [la.make_action("x", "x", "true")]}])
-    args = argparse.Namespace(force=True, results=str(tmp_path / "r.json"))
+    plan = la.action_plan({}, [{"host": label, "actions": [
+        la.make_action("x", "harmless\x1b[8m", "rm -rf /srv")]}])
+    args = argparse.Namespace(force=force, results=str(tmp_path / "r.json"))
     return la.do_run(plan, hosts, None, args), seen
 
 
@@ -391,3 +498,68 @@ def test_run_matches_host_written_with_user_and_port(monkeypatch, tmp_path):
     host = {"target": "web01", "user": "admin", "port": "2222"}
     _, seen = _run(monkeypatch, tmp_path, "admin@web01:2222", [host])
     assert seen == [host]
+
+
+def test_the_prompt_shows_the_commands(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr("builtins.input", lambda _: "n")
+    host = {"target": "web01", "user": None, "port": None}
+    res, seen = _run(monkeypatch, tmp_path, "web01", [host], force=False)
+    err = capsys.readouterr().err
+    assert "rm -rf /srv" in err and "\x1b" not in err
+    assert res[0]["status"] == "skipped" and seen == []
+
+
+def test_an_interrupted_run_keeps_its_results(monkeypatch, tmp_path):
+    def stop(_):
+        raise KeyboardInterrupt
+    monkeypatch.setattr("builtins.input", stop)
+    host = {"target": "web01", "user": None, "port": None}
+    with pytest.raises(KeyboardInterrupt):
+        _run(monkeypatch, tmp_path, "web01", [host], force=False)
+    doc = json.loads((tmp_path / "r.json").read_text())
+    assert doc["hosts"][0]["status"] == "interrupted"
+
+
+# --- command line -----------------------------------------------------------
+
+def test_exit_codes(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "hosts").write_text("web01\n")
+    la.write_json("p.json", la.action_plan({}, [{"host": "web01", "actions": planned("a")}]))
+    assert stat.S_IMODE(os.stat("p.json").st_mode) == 0o600
+    run = ["run", "--plan", "p.json", "-H", "hosts", "-y"]
+    body = "===ACTION===\nid|a\nvalidate|needed\nrun|%s\n===END===\n"
+    for res, rc in ((Result("h", ok=True, stdout=body % "ok"), 0),
+                    (Result("h", ok=True, stdout=body % "fail"), 3),
+                    (Result("h", ok=False, error="timeout"), 3)):
+        monkeypatch.setattr(la, "run_one", lambda *a, r=res: r)
+        assert la.main(run) == rc
+    assert la.main(["run", "--plan", "p.json", "-H", "missing", "-y"]) == 2
+    assert la.main(run + ["--results", "no/such/dir"]) == 2
+    (tmp_path / "bad.json").write_text(json.dumps(
+        {"schema": la.ACTION_PLAN_SCHEMA, "hosts": [{"host": "h", "actions": [{"id": "a"}]}]}))
+    assert la.main(["run", "--plan", "bad.json", "-H", "hosts", "-y"]) == 2
+    for extra in ("--security", "--expire"):
+        with pytest.raises(SystemExit):        # an action plan is final
+            la.main(run + [extra])
+
+
+# --- shared helpers ----------
+
+def test_host_list_ipv6_and_refused_names(tmp_path):
+    import ssh_exec
+    p = tmp_path / "h"
+    p.write_text("[fd00::1]:2222\nroot@fd00::2\nweb:22 # note\n-oProxyCommand=x\n")
+    hosts = ssh_exec.parse_hosts(str(p))
+    assert [(h["target"], h["user"], h["port"]) for h in hosts[:3]] == [
+        ("fd00::1", None, "2222"), ("fd00::2", "root", None), ("web", None, "22")]
+    assert ssh_exec.host_label(hosts[0]) == "[fd00::1]:2222"
+    res = ssh_exec.run_one(hosts[3], "true", ssh_exec.SSHConfig(user="u"))
+    assert not res.ok and "refused" in res.error
+
+
+def test_caller_ssh_options_come_first():
+    import ssh_exec
+    cmd = ssh_exec._base_cmd({"target": "h"}, ssh_exec.SSHConfig(
+        ssh_opts=["ConnectTimeout=30"]))
+    assert cmd[1:3] == ["-o", "ConnectTimeout=30"]

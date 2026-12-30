@@ -4,6 +4,42 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 semantic versioning.
 
+## [1.2.0] - 2026-12-30
+
+### Security
+- Package names that `dnf` would read as an option are refused.
+- The prompt shows the commands that will run, not only their description, and
+  control characters from a plan do not reach the terminal.
+- A firewall action never closes the port that the SSH session itself uses, also
+  when the plan names another one.
+- A host or user name that starts with `-` is refused.
+
+### Added
+- Exit code 3 when a host was unreachable or an action failed, and 2 with a short
+  message for a missing file or a plan that is not complete.
+- An action without an outcome is reported as `unknown`, and a host whose output
+  broke off as `incomplete`. What was done by then is kept.
+- Results are written after every host, also when the run is interrupted.
+- IPv6 addresses with a port in the host list: `[2001:db8::1]:2222`.
+
+### Changed
+- An account that was used after the plan was made is not locked, also when it is
+  not logged in at the moment. One that is locked already is skipped.
+- An account is only locked if its UID is the one in the plan, and never the one
+  the tool connects as.
+- A lock without `--expire` says when SSH keys of the account stay valid.
+- `--security` and `--expire` with a finished action plan are an error. They were
+  ignored.
+- Plans and results are readable by the owner only.
+
+### Removed
+- `run --workers`, which had no effect. Hosts are handled one after another.
+
+### Fixed
+- `--security` also applies to the check whether an update is still pending.
+- Output of a command could be mistaken for its outcome, and a command that reads
+  its input could swallow the actions after it.
+
 ## [1.1.1] - 2026-12-30
 
 ### Security

@@ -2,7 +2,9 @@
 # them out of version control.
 action_plan.json
 *action*.json
-!examples/action_plan.json
+*_plan.json
+!examples/*_plan.json
+!tests/fixtures/*_plan.json
 apply_results.json
 *results*.json
 
