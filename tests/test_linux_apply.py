@@ -260,3 +260,134 @@ def test_adapt_firewall_rejects_wrong_schema():
 
 def test_all_adapters_registered():
     assert set(la.ADAPTERS) == {"patch", "users", "firewall"}
+
+
+# --- apply safety -----------------------------------------------------------
+
+def _run_locally(script, tmp_path=None):
+    env = dict(os.environ)
+    if tmp_path:
+        env["PATH"] = "%s:%s" % (tmp_path, env["PATH"])
+    out = subprocess.run(["bash"], input=script, text=True, capture_output=True,
+                         env=env, cwd=str(tmp_path) if tmp_path else None)
+    return la.parse_host_result(Result("h", ok=True, stdout=out.stdout))
+
+
+@pytest.mark.parametrize("name", ["$(touch pwned)", "`touch pwned`", 'a";touch pwned;"'])
+def test_action_id_is_never_executed(tmp_path, name):
+    res = _run_locally(la.build_host_script(
+        [la.make_action("h:lock:" + name, "x", run="true", validate="false")]), tmp_path)
+    assert not (tmp_path / "pwned").exists()
+    assert res["actions"][0]["id"] == "h:lock:" + name
+
+
+def test_action_id_cannot_inject_lines():
+    res = _run_locally(la.build_host_script(
+        [la.make_action("a\nrun|ok", "x", run="false")]))
+    assert [a["outcome"] for a in res["actions"]] == ["failed"]
+
+
+@pytest.mark.parametrize("rc,outcome", [(100, "applied"), (0, "skipped_not_needed"),
+                                        (1, "check_failed"), (127, "check_failed")])
+def test_dnf_check_failure_is_not_reported_as_current(tmp_path, rc, outcome):
+    dnf = tmp_path / "dnf"
+    dnf.write_text('#!/bin/sh\ncase "$*" in *check-update*) exit %d;; esac\n' % rc)
+    dnf.chmod(0o755)
+    plan = {"schema": "linux-patch.update-plan",
+            "hosts": [{"host": "h", "reachable": True, "updates": [{"name": "bash"}]}]}
+    acts = la.adapt_patch_plan(plan)["hosts"][0]["actions"]
+    res = _run_locally(la.build_host_script(acts), tmp_path)
+    assert res["actions"][0]["outcome"] == outcome
+    assert la._counts(res["actions"])["failed"] == (outcome == "check_failed")
+
+
+FAKE_FW = """#!/bin/bash
+# state: files runtime/<service|port>=<name> and permanent/...
+cd %s; mode=runtime
+for a in "$@"; do case "$a" in
+  --permanent) mode=permanent ;;
+  --reload) rm -f runtime/*; cp permanent/* runtime/ 2>/dev/null; echo r >> reloads; exit 0 ;;
+  --query-*) [ -e "$mode/$(echo "${a#--query-}" | tr / _)" ]; exit ;;
+  --list-ports) ls $mode | sed -n 's/^port=//p' | tr _ / | tr '\\n' ' '; exit 0 ;;
+  --add-*) touch "$mode/$(echo "${a#--add-}" | tr / _)"; exit 0 ;;
+  --remove-*) rm -f "$mode/$(echo "${a#--remove-}" | tr / _)"; exit 0 ;;
+esac; done
+"""
+
+
+def _firewall(tmp_path, runtime, permanent, ssh_port="22/tcp", **changes):
+    for mode, names in (("runtime", runtime), ("permanent", permanent)):
+        (tmp_path / mode).mkdir()
+        for n in names:
+            (tmp_path / mode / n.replace("/", "_")).touch()
+    fw = tmp_path / "firewall-cmd"
+    fw.write_text(FAKE_FW % tmp_path)
+    fw.chmod(0o755)
+    plan = {"schema": "linux-firewall.rule-plan", "options": {"ssh_port": ssh_port},
+            "hosts": [{"host": "h", "reachable": True, "backend": "firewalld",
+                       "managed": True, "default_zone": "public", "changes": changes}]}
+    acts = la.adapt_firewall_plan(plan)["hosts"][0]["actions"]
+    res = _run_locally(la.build_host_script(acts), tmp_path)
+    after = {p.name.replace("_", "/") for p in (tmp_path / "runtime").iterdir()}
+    return [a["outcome"] for a in res["actions"]], after
+
+
+def test_firewall_add_present_only_at_runtime_survives(tmp_path):
+    out, after = _firewall(tmp_path, ["service=ssh", "service=https"],
+                           ["service=ssh"], add_services=["https"])
+    assert out == ["applied", "applied"]
+    assert after == {"service=ssh", "service=https"}
+
+
+def test_firewall_remove_present_only_in_permanent(tmp_path):
+    out, after = _firewall(tmp_path, ["service=ssh"],
+                           ["service=ssh", "service=telnet"],
+                           remove_services=["telnet"])
+    assert out == ["applied", "applied"] and after == {"service=ssh"}
+
+
+def test_firewall_no_change_no_reload(tmp_path):
+    both = ["service=ssh", "service=https"]
+    out, _ = _firewall(tmp_path, both + ["service=tmp"], both, add_services=["https"])
+    assert out == ["skipped_not_needed"] * 2
+    assert not (tmp_path / "reloads").exists()
+
+
+@pytest.mark.parametrize("ssh,port", [("service=ssh", "22/tcp"),
+                                      ("port=2222/tcp", "2222/tcp"),
+                                      ("port=2200-2300/tcp", "2222")])
+def test_firewall_reload_refused_when_it_would_drop_ssh(tmp_path, ssh, port):
+    out, after = _firewall(tmp_path, [ssh], [], ssh_port=port, add_services=["https"])
+    assert out == ["applied", "check_failed"]
+    assert ssh in after and not (tmp_path / "reloads").exists()
+
+
+def test_firewall_range_covering_ssh_is_never_removed(tmp_path):
+    out, after = _firewall(tmp_path, ["port=20-30/tcp"], ["port=20-30/tcp"],
+                           remove_ports=["20-30/tcp"], add_services=["https"])
+    assert "port=20-30/tcp" in after
+
+
+def _run(monkeypatch, tmp_path, label, hosts):
+    import argparse
+    seen = []
+
+    def fake(host, script, cfg):
+        seen.append(host)
+        return Result(label, ok=True, stdout="===ACTION===\nid|x\nvalidate|needed\nrun|ok\n")
+    monkeypatch.setattr(la, "run_one", fake)
+    plan = la.action_plan({}, [{"host": label, "actions": [la.make_action("x", "x", "true")]}])
+    args = argparse.Namespace(force=True, results=str(tmp_path / "r.json"))
+    return la.do_run(plan, hosts, None, args), seen
+
+
+def test_run_never_connects_outside_the_host_list(monkeypatch, tmp_path):
+    res, seen = _run(monkeypatch, tmp_path, "evil.example",
+                     [{"target": "web01", "user": None, "port": None}])
+    assert seen == [] and res[0]["status"] == "not_in_hosts"
+
+
+def test_run_matches_host_written_with_user_and_port(monkeypatch, tmp_path):
+    host = {"target": "web01", "user": "admin", "port": "2222"}
+    _, seen = _run(monkeypatch, tmp_path, "admin@web01:2222", [host])
+    assert seen == [host]

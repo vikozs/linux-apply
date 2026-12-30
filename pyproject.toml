@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linux-apply"
-version = "1.1.0"
+version = "1.1.1"
 description = "Shared applier for the Linux Fleet Toolkit. Converts a tool's plan into a normalized action plan and runs it over SSH, re-validating each action against live state first."
 readme = "README.md"
 requires-python = ">=3.9"

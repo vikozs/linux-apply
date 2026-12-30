@@ -46,7 +46,8 @@ shell snippets (values from the source plan are shell-quoted).
   skipped. root and UID 0 are dropped defensively.
 - **firewall** — `linux-firewall.rule-plan`. Per-rule firewalld actions for
   managed hosts, each guarded by a live `firewall-cmd --query` (add only if
-  absent, remove only if present), then one reload per host. Removal of the ssh
+  absent, remove only if present), then one reload per host, only after a change
+  and never when it would close SSH. Removal of the ssh
   service or the control SSH port is dropped defensively; nftables and unmanaged
   hosts are skipped.
 
