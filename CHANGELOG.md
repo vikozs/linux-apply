@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 semantic versioning.
 
+## [1.1.1] - 2026-12-30
+
+### Security
+- Action ids are quoted in the generated script.
+- Remote output is split on newlines only, so unusual characters in it cannot be
+  mistaken for a section header.
+- Hosts are matched by their full `user@host:port` label, and a host that is in
+  the plan but not in the `-H` list is skipped and reported as `not_in_hosts`.
+
+### Changed
+- `validate` has a clear contract: exit 0 means still needed, 1 not needed, and
+  anything else means the check failed. A failed check is reported as
+  `check_failed` and counted as failed, not as skipped.
+
+### Fixed
+- Firewall rules are checked in both the permanent and the runtime config.
+- The firewalld reload runs only after a change, and is refused when it would
+  close SSH access that is open only in the runtime config.
+- The SSH port guard also covers port ranges.
+- A timed-out run keeps the output received so far. With password sudo, the
+  staged script goes to `/dev/shm` when possible, so a full `/tmp` no longer
+  prevents a connection.
+
 ## [1.1.0] - 2026-07-31
 
 ### Added
