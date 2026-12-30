@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-linux_apply.py — a shared applier for the Linux Fleet Toolkit.
+linux_apply.py: a shared applier for the Linux Fleet Toolkit.
 
 The family's discover tools each emit a plan describing what should change.
 This is the common executor that turns such a plan into a normalized action
@@ -24,7 +24,8 @@ Wired adapters:
     patch     linux-patch.update-plan   -> dnf update actions, guarded by a live
               `dnf check-update` of the same packages.
     users     linux-users.account-plan  -> lock (and optionally expire) actions,
-              guarded by "account exists and is not currently logged in".
+              guarded by the live state of the account: still there, the same
+              UID, not used since the plan was made, not locked already.
     firewall  linux-firewall.rule-plan  -> per-rule firewalld actions, each
               guarded by a live firewall-cmd query, plus a reload.
 """
@@ -32,17 +33,21 @@ Wired adapters:
 import argparse
 import datetime as _dt
 import json
+import os
 import re
+import stat
 import sys
 
 from ssh_exec import SSHConfig, host_label, parse_hosts, run_one
 
-__version__ = "1.1.1"
-BUILD = "2026-12-30.1.1.1"
+__version__ = "1.2.0"
+BUILD = "2026-12-30.1.2.0"
 
 ACTION_PLAN_SCHEMA = "linux-apply.action-plan"
 RESULT_SCHEMA = "linux-apply.result"
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
+
+EXIT_OK, EXIT_USAGE, EXIT_INCOMPLETE, EXIT_INTERRUPTED = 0, 2, 3, 130
 
 
 # ---------------------------------------------------------------------------
@@ -76,18 +81,39 @@ def load_action_plan(path):
     plan = _load_json(path)
     if plan.get("schema") != ACTION_PLAN_SCHEMA:
         raise ValueError("not a %s file: %s" % (ACTION_PLAN_SCHEMA, path))
+    try:
+        ok = all(isinstance(h["host"], str) and h["host"]
+                 and isinstance(a["id"], str) and a["id"]
+                 and isinstance(a["run"], str) and a["run"].strip()
+                 and isinstance(a.get("validate") or "", str)
+                 for h in plan["hosts"] for a in h["actions"])
+    except (KeyError, TypeError, AttributeError):
+        ok = False
+    if not ok:
+        raise ValueError("%s is not a complete action plan: every host needs actions "
+                         "with an id and a run command" % path)
     return plan
 
 
 def _load_json(path):
     try:
         with open(path) as fh:
-            return json.load(fh)
+            doc = json.load(fh)
     except json.JSONDecodeError as e:
         raise ValueError("%s is not valid JSON: %s" % (path, e))
+    if not isinstance(doc, dict):
+        raise ValueError("%s is not a plan" % path)
+    return doc
 
 
 def write_json(path, doc):
+    """Write for the owner only: plans and results describe weak spots."""
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
     with open(path, "w") as fh:
         json.dump(doc, fh, indent=2)
         fh.write("\n")
@@ -124,13 +150,18 @@ def adapt_patch_plan(plan, security_only=False):
         if not updates:
             continue
         names = [u["name"] for u in updates]
+        for n in names:
+            # dnf would read a leading "-" as an option, quoted or not
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+:~^-]*", str(n)):
+                raise ValueError("%s: %r is not a package name" % (h["host"], n))
         nsec = sum(1 for u in updates if u.get("security"))
         pkgs = " ".join(_shquote(n) for n in names)
         sec = "--security " if security_only else ""
         # 100 = still pending, 0 = current. Anything else (repo down, no dnf)
         # means we do not know, which must not look like "not needed".
-        validate = ("dnf -q check-update %s >/dev/null 2>&1; "
-                    "case $? in 100) exit 0;; 0) exit 1;; *) exit 2;; esac" % pkgs)
+        validate = ("dnf -q %scheck-update %s >/dev/null 2>&1; "
+                    "case $? in 100) exit 0;; 0) exit 1;; *) exit 2;; esac"
+                    % (sec, pkgs))
         run = "dnf -y %supdate %s" % (sec, pkgs)
         host_actions.append({
             "host": h["host"],
@@ -147,13 +178,63 @@ def adapt_patch_plan(plan, security_only=False):
         host_actions=host_actions)
 
 
+def _lock_guard(user, uid, since, expire):
+    """Check on the host that an account may still be locked, and has to be.
+
+    1 (not needed): it is gone, logged in now or since the plan was made, or
+    locked already. 2 (refused): another UID than in the plan, UID 0, the account
+    this runs through, or a state that cannot be read.
+    """
+    q = _shquote(user)
+    done = '[ -n "$exp" ] && [ "$exp" -le $(( $(date +%s) / 86400 ))' if expire else ""
+    return "\n".join([
+        "export LC_ALL=C",
+        "uid=$(id -u -- %s 2>/dev/null) || exit 1" % q,
+        '[ "$uid" = %d ] && [ "$uid" != 0 ] || exit 2' % uid,
+        '[ "${login_user:-}" != %s ] || exit 2' % q,
+        "on=$(who 2>/dev/null) || exit 2",
+        "printf '%%s\\n' \"$on\" | awk '{print $1}' | grep -qxF -- %s && exit 1" % q,
+        "last=$(lastlog -u %s 2>/dev/null | tail -n +2)" % q,
+        'case "$last" in',
+        '"") exit 2 ;;',
+        '*"Never logged in"*) ;;',
+        "*) last=$(printf '%s' \"$last\" | awk "
+        "'{print $(NF-5),$(NF-4),$(NF-3),$(NF-2),$(NF-1),$NF}')",
+        '   [ -n "$last" ] && last=$(date -d "$last" +%s 2>/dev/null) || exit 2',
+        '   [ "$last" -le %d ] || exit 1 ;;' % since,
+        "esac",
+        "entry=$(getent shadow %s 2>/dev/null) || exit 2" % q,
+        "IFS=: read -r _ pw _ _ _ _ _ exp _ <<< \"$entry\"",
+        'case "$pw" in "!"*|"*"*) %s ;; esac'
+        % ("if %s ]; then exit 1; fi" % done if expire else "exit 1"),
+        "exit 0"])
+
+
+def _plan_epoch(plan, host):
+    """When the plan looked at this host, by the host's own clock if known."""
+    try:
+        return int((host.get("facts") or {})["now_epoch"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    try:
+        when = _dt.datetime.fromisoformat(str(plan["generated"]).replace("Z", "+00:00"))
+    except (KeyError, ValueError):
+        raise ValueError("the plan does not say when it was made, so later logins "
+                         "cannot be told apart")
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=_dt.timezone.utc)
+    return int(when.timestamp())
+
+
 def adapt_users_plan(plan, expire=False):
     """linux-users.account-plan -> action plan.
 
-    One lock action per stale candidate. The guard re-validates on the host:
-    the account must still exist and must NOT be currently logged in, so an
-    account that came back between discover and apply is skipped. Defensively
+    One lock action per stale candidate. The guard re-validates on the host, so
+    an account that was used between discover and apply is skipped. Defensively
     skips root / UID 0 even though the plan already excludes protected accounts.
+
+    `usermod -L` locks the password only. A key in authorized_keys keeps working
+    unless the account is also expired, so the description says so.
     """
     if plan.get("schema") != "linux-users.account-plan":
         raise ValueError("expected a linux-users.account-plan, got %r"
@@ -163,24 +244,28 @@ def adapt_users_plan(plan, expire=False):
         if not h.get("reachable"):
             continue
         actions = []
+        since = _plan_epoch(plan, h) if h.get("candidates") else 0
+        with_keys = {k.get("user") for k in h.get("keys") or []}
         for c in h.get("candidates", []):
             user = c.get("user", "")
             if (not user or user == "root" or c.get("uid") == 0
                     or user.startswith("-")):
                 continue                      # defensive: never lock root/UID 0
+            if type(c.get("uid")) is not int:
+                raise ValueError("%s: no UID for account %r" % (h["host"], user))
             q = _shquote(user)
-            # still needed if the account exists AND no one is logged in as it
-            validate = ("id %s >/dev/null 2>&1 && "
-                        "! who 2>/dev/null | awk '{print $1}' | grep -qxF -- %s"
-                        % (q, q))
+            validate = _lock_guard(user, c["uid"], since, expire)
             run = "usermod -L %s" % q
             kind = "account.lock"
             if expire:
                 run += " && chage -E 1 %s" % q
                 kind = "account.lock_expire"
+            keys = not expire and user in with_keys
             actions.append(make_action(
                 action_id="%s:lock:%s" % (h["host"], user),
-                description="lock%s account %s" % ("/expire" if expire else "", user),
+                description="lock%s account %s%s" % (
+                    "/expire" if expire else "", user,
+                    " (SSH keys stay valid without --expire)" if keys else ""),
                 run=run, validate=validate, kind=kind))
         if actions:
             host_actions.append({"host": h["host"], "actions": actions})
@@ -206,17 +291,20 @@ def _port_covers(p, ssh_port):
 def _reload_guard(zq, ssh_port):
     """Reload only after a real change, and never if it would drop SSH.
 
+    Checks the port from the plan and the one this very session came in through,
+    which the script puts in $ssh_port.
+
     `firewall-cmd --reload` discards runtime-only rules. If SSH is open only at
     runtime, reloading closes it, so refuse (exit 2) unless the permanent
     config has it too.
     """
     lo, _, proto = _split_port(ssh_port) or (22, 22, "tcp")
     svc = "firewall-cmd %%s--zone=%s --query-service=ssh >/dev/null 2>&1" % zq
-    port = ("firewall-cmd %%s--zone=%s --list-ports 2>/dev/null | tr ' ' '\\n' | "
-            "awk -F/ -v p=%d -v t=%s '$2==t{n=split($1,r,\"-\"); "
-            "if(p>=r[1]+0 && p<=r[n]+0) f=1} END{exit !f}'" % (zq, lo, proto))
+    port = ("firewall-cmd %%%%s--zone=%s --list-ports 2>/dev/null | tr ' ' '\\n' | "
+            "awk -F/ -v p=%%s -v t=%s '$2==t{n=split($1,r,\"-\"); "
+            "if(p>=r[1]+0 && p<=r[n]+0) f=1} END{exit !f}'" % (zq, proto))
     lines = ['[ "$changed" -gt 0 ] || exit 1']
-    for check in (svc, port):
+    for check in (svc, port % lo, port % ('"${ssh_port:-%d}"' % lo)):
         lines.append("if %s; then %s || exit 2; fi"
                      % (check % "", check % "--permanent "))
     lines.append("exit 0")
@@ -254,6 +342,11 @@ def adapt_firewall_plan(plan):
             validate = " || ".join(
                 "%sfirewall-cmd %s--zone=%s --query-%s=%s >/dev/null 2>&1"
                 % (neg, mode, zq, what, q) for mode in ("--permanent ", ""))
+            span = _split_port(name) if kind_op == "remove-port" else None
+            if span and span[2] == "tcp":
+                # not the port this session came in through, whatever the plan says
+                validate = ('if [ "${ssh_port:-0}" -ge %d ] && [ "${ssh_port:-0}" -le %d ]; '
+                            "then exit 2; fi; %s" % (span[0], span[1], validate))
             run = "firewall-cmd --permanent --zone=%s --%s=%s" % (zq, kind_op, q)
             actions.append(make_action(
                 action_id="%s:%s:%s" % (h["host"], kind_op, name),
@@ -293,121 +386,181 @@ ADAPTERS = {"patch": adapt_patch_plan, "users": adapt_users_plan,
 # Execution
 # ---------------------------------------------------------------------------
 
-def build_host_script(actions):
+# For the guards: who this runs through, and the port sshd was reached on. sudo
+# drops SSH_CONNECTION, so it is looked up in the parent processes.
+SCRIPT_HEAD = r"""set -u
+changed=0
+login_user=${SUDO_USER:-$(id -un)}
+ssh_port=%d
+pid=$$
+while [ "${pid:-0}" -gt 1 ]; do
+  port=$(tr '\0' '\n' 2>/dev/null <"/proc/$pid/environ" | sed -n 's/^SSH_CONNECTION=.* \([0-9][0-9]*\)$/\1/p')
+  if [ -n "$port" ]; then ssh_port=$port; break; fi
+  pid=$(sed -n 's/^PPid:[^0-9]*//p' "/proc/$pid/status" 2>/dev/null)
+done 2>/dev/null"""
+
+
+def _one_line(ident):
+    return re.sub(r"[\x00-\x1f\x7f]", "?", str(ident))
+
+
+def build_host_script(actions, ssh_port=22):
     """One script per host: for each action, validate then run, fenced.
 
-    validate runs in a subshell: 0 = needed, 1 = not needed, else the check
-    itself failed. $changed counts successful runs so far on this host.
+    validate: 0 = needed, 1 = not needed, else the check itself failed. $changed
+    counts successful runs so far on this host. Both snippets run in a subshell,
+    with no input and with their output on stderr: the script itself may arrive on
+    stdin, and stdout is only for the outcome.
     """
-    lines = ["set -u", "changed=0"]
+    def snippet(cmd):
+        return "( %s\n) </dev/null 1>&2" % cmd
+
+    lines = [SCRIPT_HEAD % ssh_port]
     for a in actions:
-        # The id carries names from the source plan. Quote it, keep it one line.
-        ident = re.sub(r"[\x00-\x1f\x7f]", "?", str(a["id"]))
-        run = ('if %s; then echo "run|ok"; changed=$((changed+1)); '
-               'else echo "run|fail"; fi' % a["run"])
+        run = [snippet(a["run"]),
+               'if [ $? = 0 ]; then echo "run|ok"; changed=$((changed+1)); '
+               'else echo "run|fail"; fi']
         lines.append('echo "===ACTION==="')
-        lines.append("printf '%%s\\n' %s" % _shquote("id|" + ident))
+        # The id carries names from the source plan. Quote it, keep it one line.
+        lines.append("printf '%%s\\n' %s" % _shquote("id|" + _one_line(a["id"])))
         if a.get("validate"):
-            lines += ["( %s )" % a["validate"],
+            lines += [snippet(a["validate"]),
                       "case $? in",
-                      '0) echo "validate|needed"', "  %s ;;" % run,
+                      '0) echo "validate|needed"', *run, ";;",
                       '1) echo "validate|skip" ;;',
                       '*) echo "validate|error" ;;',
                       "esac"]
         else:
-            lines += ['echo "validate|needed"', run]
+            lines += ['echo "validate|needed"', *run]
     lines.append('echo "===END==="')
     return "\n".join(lines) + "\n"
 
 
-def parse_host_result(res):
-    """Parse fenced action output into per-action outcomes."""
-    if not res.ok:
-        return {"reachable": False, "error": res.error, "actions": []}
-    actions = []
-    cur = None
+def _outcome(got):
+    if got.get("validate") == "skip":
+        return "skipped_not_needed"
+    if got.get("validate") == "error":
+        return "check_failed"
+    return {"ok": "applied", "fail": "failed"}.get(got.get("run"), "unknown")
+
+
+def parse_host_result(res, planned):
+    """Match the fenced output with the planned actions.
+
+    Also reads the output of a run that broke off: what was done by then was
+    done. An action without an outcome is `unknown`.
+    """
+    seen, ended = [], False
     for line in res.stdout.split("\n"):
         s = line.strip()
         if s == "===ACTION===":
-            cur = {"id": None, "validate": None, "run": None}
-            actions.append(cur)
-            continue
-        if s == "===END===" or cur is None:
-            continue
-        if "|" not in s:
-            continue
-        k, v = s.split("|", 1)
-        if k == "id":
-            cur["id"] = v
-        elif k == "validate":
-            cur["validate"] = v
-        elif k == "run":
-            cur["run"] = v
-    for a in actions:
-        if a["validate"] == "skip":
-            a["outcome"] = "skipped_not_needed"
-        elif a["validate"] == "error":
-            a["outcome"] = "check_failed"
-        elif a["run"] == "ok":
-            a["outcome"] = "applied"
-        elif a["run"] == "fail":
-            a["outcome"] = "failed"
-        else:
-            a["outcome"] = "unknown"
-    return {"reachable": True, "error": None, "actions": actions}
+            seen.append({})
+        elif s == "===END===":
+            ended = True
+        elif seen and "|" in s:
+            k, v = s.split("|", 1)
+            seen[-1].setdefault(k, v)
+    if not res.ok and not seen:
+        return {"reachable": False, "error": res.error, "status": "unreachable",
+                "actions": []}
+    actions = []
+    for i, a in enumerate(planned):
+        got = seen[i] if i < len(seen) else {}
+        if got.get("id") != _one_line(a["id"]).strip():
+            got = {}
+        actions.append({"id": a["id"], "validate": got.get("validate"),
+                        "run": got.get("run"), "outcome": _outcome(got)})
+    complete = res.ok and ended
+    return {"reachable": True,
+            "error": None if complete else res.error or "the output was cut off",
+            "status": "done" if complete else "incomplete", "actions": actions}
+
+
+def printable(msg):
+    """Plans and remote errors are not trusted to drive the terminal: anything
+    that is not plain text is shown as an escape."""
+    return "".join(c if c.isprintable() or c == "\n"
+                   else c.encode("unicode_escape").decode() for c in str(msg))
 
 
 def say(msg):
-    print(msg, file=sys.stderr, flush=True)
+    print(printable(msg).encode("utf-8", "backslashreplace").decode(),
+          file=sys.stderr, flush=True)
 
 
 def _confirm(prompt, force):
     if force:
         return True
     try:
-        return input(prompt + " [y/N] ").strip().lower() in ("y", "yes")
+        return input(printable(prompt) + " [y/N] ").strip().lower() in ("y", "yes")
     except EOFError:
         return False
 
 
 def do_run(plan, hosts, cfg, args):
-    say("linux-apply %s [build %s] — run, %d action(s) across %d host(s)"
-        % (__version__, BUILD, plan["summary"]["actions"], plan["summary"]["hosts"]))
+    todo = [h for h in plan["hosts"] if h["actions"]]
+    say("linux-apply %s [build %s]: run, %d action(s) across %d host(s)"
+        % (__version__, BUILD, sum(len(h["actions"]) for h in todo), len(todo)))
     by_label = {host_label(h): h for h in hosts}
     results = []
-    for hp in plan["hosts"]:
-        host_target = hp["host"]
-        actions = hp["actions"]
-        if not actions:
-            continue
-        host = by_label.get(host_target)
-        if host is None:
-            # -H is the boundary: never connect to a host only the plan names.
-            results.append({"host": host_target, "reachable": None,
-                            "error": "not in the -H host list",
-                            "status": "not_in_hosts", "actions": []})
-            say("  %-40s skipped: not in the -H host list" % host_target)
-            continue
-        desc = "; ".join(a["description"] for a in actions)
-        if not _confirm("  Run on %s [%s]?" % (host_target, desc), args.force):
-            results.append({"host": host_target, "reachable": True,
-                            "status": "skipped", "actions": []})
-            say("  %-40s skipped" % host_target)
-            continue
-        res = run_one(host, build_host_script(actions), cfg)
-        parsed = parse_host_result(res)
-        parsed["host"] = host_target
-        results.append(parsed)
-        if not parsed["reachable"]:
-            say("  %-40s FAILED: %s" % (host_target, parsed["error"]))
-        else:
-            counts = _counts(parsed["actions"])
-            say("  %-40s applied %d, skipped %d, failed %d"
-                % (host_target, counts["applied"], counts["skipped_not_needed"],
-                   counts["failed"]))
+    # Written first, so that a path that cannot be written stops the run here, and
+    # after every host, so that an interruption loses nothing.
     _write_results(args.results, plan, results)
-    _summary(results)
+    try:
+        for hp in todo:
+            entry = {"host": hp["host"], "reachable": None, "error": None,
+                     "status": "interrupted", "actions": []}
+            results.append(entry)
+            _run_host(entry, hp["actions"], by_label.get(hp["host"]), cfg, args,
+                      lambda: _write_results(args.results, plan, results))
+            _write_results(args.results, plan, results)
+    finally:
+        _write_results(args.results, plan, results)
+        say("Results: %s" % args.results)
+        _summary(results)
     return results
+
+
+def _run_host(entry, actions, host, cfg, args, save):
+    label = entry["host"]
+    if host is None:
+        # -H is the boundary: never connect to a host only the plan names.
+        entry.update(error="not in the -H host list", status="not_in_hosts")
+        say("  %-40s skipped: not in the -H host list" % label)
+        return
+    if not args.force:
+        # The commands come from a file, and a description can say anything.
+        for a in actions:
+            say("  %s: %s" % (label, a.get("description") or a["id"]))
+            say("      run:   %s" % a["run"].replace("\n", "\n             "))
+            if a.get("validate"):
+                say("      check: %s" % a["validate"].replace("\n", "\n             "))
+    if not _confirm("  Run %d action(s) on %s?" % (len(actions), label), args.force):
+        entry["status"] = "skipped"
+        say("  %-40s skipped" % label)
+        return
+    # Written before the change: if this run dies now, their state is not known.
+    entry["actions"] = [{"id": a["id"], "validate": None, "run": None,
+                         "outcome": "unknown"} for a in actions]
+    save()
+    port = str(host.get("port") or getattr(cfg, "port", None) or 22)
+    res = run_one(host, build_host_script(actions, int(port) if port.isdigit() else 22),
+                  cfg)
+    entry.update(parse_host_result(res, actions))
+    if not entry["reachable"]:
+        say("  %-40s FAILED: %s" % (label, entry["error"]))
+        return
+    counts = _counts(entry["actions"])
+    say("  %-40s applied %d, skipped %d, failed or unknown %d"
+        % (label, counts["applied"], counts["skipped_not_needed"], counts["failed"]))
+    if entry["error"]:
+        say("    ERROR: %s" % entry["error"])
+    for a in entry["actions"]:
+        if a["outcome"] in FAILED:
+            say("    %s: %s" % (a["outcome"], a["id"]))
+
+
+FAILED = ("failed", "check_failed", "unknown")
 
 
 def _counts(actions):
@@ -415,7 +568,12 @@ def _counts(actions):
     c = Counter(a["outcome"] for a in actions)
     return {"applied": c.get("applied", 0),
             "skipped_not_needed": c.get("skipped_not_needed", 0),
-            "failed": sum(c.get(k, 0) for k in ("failed", "check_failed", "unknown"))}
+            "failed": sum(c.get(k, 0) for k in FAILED)}
+
+
+def _incomplete(results):
+    return any(r["status"] in ("unreachable", "incomplete", "interrupted")
+               or _counts(r["actions"])["failed"] for r in results)
 
 
 def _summary(results):
@@ -423,8 +581,10 @@ def _summary(results):
     for r in results:
         for k, v in _counts(r.get("actions", [])).items():
             tot[k] += v
-    say("\nApplied: %d  skipped (not needed): %d  failed: %d"
-        % (tot["applied"], tot["skipped_not_needed"], tot["failed"]))
+    say("\nApplied: %d  skipped (not needed): %d  failed or unknown: %d  "
+        "unreachable hosts: %d"
+        % (tot["applied"], tot["skipped_not_needed"], tot["failed"],
+           sum(1 for r in results if r["status"] == "unreachable")))
 
 
 def _write_results(path, plan, results):
@@ -433,7 +593,6 @@ def _write_results(path, plan, results):
            "generator": {"tool": "linux-apply", "version": __version__, "build": BUILD},
            "source": plan.get("source"), "hosts": results}
     write_json(path, doc)
-    say("Results: %s" % path)
 
 
 # ---------------------------------------------------------------------------
@@ -466,7 +625,6 @@ def _add_conn_args(ap):
     ap.add_argument("--host-key-checking", default="accept-new")
     ap.add_argument("--connect-timeout", type=int, default=10)
     ap.add_argument("--cmd-timeout", type=int, default=600)
-    ap.add_argument("--workers", type=int, default=8)
 
 
 def _adapt(from_tool, plan_path, opts):
@@ -514,38 +672,40 @@ def main(argv=None):
                     help="skip per-host confirmation")
 
     args = ap.parse_args(argv)
+    for flag, tool in (("security", "patch"), ("expire", "users")):
+        # An action plan is final, so a switch that shapes one would do nothing.
+        if getattr(args, flag) and args.from_tool != tool:
+            ap.error("--%s only works with --from %s" % (flag, tool))
+    if args.cmd == "run" and bool(args.from_tool) != bool(args.tool_plan):
+        ap.error("--from and --tool-plan go together")
 
-    if args.cmd == "adapt":
-        try:
-            plan = _adapt(args.from_tool, args.plan,
-                          {"security": args.security, "expire": args.expire})
-        except (ValueError, KeyError, OSError) as e:
-            say("error: %s" % e)
-            return 2
-        write_json(args.output, plan)
-        say("Action plan: %s (%d action(s), %d host(s))"
-            % (args.output, plan["summary"]["actions"], plan["summary"]["hosts"]))
-        return 0
-
-    # run
     try:
-        if args.from_tool:
-            if not args.tool_plan:
-                ap.error("--from requires --tool-plan")
-            plan = _adapt(args.from_tool, args.tool_plan,
-                          {"security": args.security, "expire": args.expire})
+        opts = {"security": args.security, "expire": args.expire}
+        if args.cmd == "adapt" or args.from_tool:
+            path = args.plan if args.cmd == "adapt" else args.tool_plan
+            try:
+                plan = _adapt(args.from_tool, path, opts)
+            except (KeyError, TypeError, AttributeError) as e:
+                raise ValueError("%s is not a complete plan: %r" % (path, e))
         else:
             plan = load_action_plan(args.plan)
-    except (ValueError, KeyError, OSError) as e:
-        say("error: %s" % e)
-        return 2
+        if args.cmd == "adapt":
+            write_json(args.output, plan)
+            say("Action plan: %s (%d action(s), %d host(s))"
+                % (args.output, plan["summary"]["actions"], plan["summary"]["hosts"]))
+            return EXIT_OK
 
-    hosts = parse_hosts(args.hosts) if args.hosts else []
-    if not hosts:
-        ap.error("no hosts: pass -H/--hosts FILE")
-    cfg = build_cfg(args)
-    do_run(plan, hosts, cfg, args)
-    return 0
+        hosts = parse_hosts(args.hosts) if args.hosts else []
+        if not hosts:
+            ap.error("no hosts: pass -H/--hosts FILE")
+        results = do_run(plan, hosts, build_cfg(args), args)
+    except (OSError, RuntimeError, ValueError) as e:
+        say("error: %s" % e)
+        return EXIT_USAGE
+    except KeyboardInterrupt:
+        say("\ninterrupted")
+        return EXIT_INTERRUPTED
+    return EXIT_INCOMPLETE if _incomplete(results) else EXIT_OK
 
 
 if __name__ == "__main__":
